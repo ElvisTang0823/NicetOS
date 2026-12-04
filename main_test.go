@@ -233,6 +233,74 @@ func TestPageContentDecisionsUseSeparateCacheEntries(t *testing.T) {
 	}
 }
 
+func TestAllowedHTMLOnlyCachesSameOriginPassiveAssets(t *testing.T) {
+	root := t.TempDir()
+	scriptPath := filepath.Join(root, "main.py")
+	script := `def check_url_with_details(url, page_html=None):
+    decision = "ALLOW" if page_html == b"<html>safe</html>" else "BLOCK"
+    return {"decision": decision, "category": "test", "confidence": 1.0, "reason": "content decision", "source": "test"}`
+	if err := os.WriteFile(scriptPath, []byte(script+"\n"), 0644); err != nil {
+		t.Fatalf("write test script: %v", err)
+	}
+
+	checker := newSiteChecker(root)
+	allowed, _, err := checker.CheckWithContent("https://example.com/page", "text/html", []byte("<html>safe</html>"))
+	if err != nil {
+		t.Fatalf("check safe page: %v", err)
+	}
+	if !allowed {
+		t.Fatal("expected safe HTML page to be allowed")
+	}
+
+	allowed, _, err = checker.CheckWithContent("https://example.com/site.css", "text/css; charset=utf-8", nil)
+	if err != nil {
+		t.Fatalf("check same-origin stylesheet: %v", err)
+	}
+	if !allowed {
+		t.Fatal("expected passive asset on an approved origin to be allowed")
+	}
+
+	allowed, _, err = checker.CheckWithContent("https://example.com/app.js", "application/javascript", nil)
+	if err != nil {
+		t.Fatalf("check same-origin script: %v", err)
+	}
+	if allowed {
+		t.Fatal("expected active script to receive its own URL decision")
+	}
+
+	allowed, _, err = checker.CheckWithContent("https://example.com/image.png", "image/png", nil)
+	if err != nil {
+		t.Fatalf("check same-origin image: %v", err)
+	}
+	if allowed {
+		t.Fatal("expected image content to receive its own URL decision")
+	}
+
+	allowed, _, err = checker.CheckWithContent("https://cdn.example.net/image.png", "image/png", nil)
+	if err != nil {
+		t.Fatalf("check asset on a different origin: %v", err)
+	}
+	if allowed {
+		t.Fatal("expected an unapproved origin to receive its own AI decision")
+	}
+
+	allowed, _, err = checker.CheckWithContent("https://example.com/unsafe", "text/html", []byte("<html>unsafe</html>"))
+	if err != nil {
+		t.Fatalf("check unsafe page: %v", err)
+	}
+	if allowed {
+		t.Fatal("expected a different HTML page to be independently blocked")
+	}
+
+	allowed, _, err = checker.CheckWithContent("https://example.com/site.css", "text/css", nil)
+	if err != nil {
+		t.Fatalf("check asset after blocked HTML: %v", err)
+	}
+	if allowed {
+		t.Fatal("expected a blocked HTML decision to revoke the temporary origin allowance")
+	}
+}
+
 func TestUnknownDomainIsBlockedWhenPythonFails(t *testing.T) {
 	root := t.TempDir()
 	scriptPath := filepath.Join(root, "main.py")

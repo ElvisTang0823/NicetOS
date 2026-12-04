@@ -12,6 +12,7 @@ import (
 	"io"
 	"log"
 	"math/big"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -68,6 +69,7 @@ type siteChecker struct {
 	aiMu       sync.Mutex
 	aiCache    map[string]aiDecision
 	aiInflight map[string]*aiCall
+	assetAllow map[string]time.Time
 }
 
 type aiDecision struct {
@@ -86,6 +88,7 @@ type aiCall struct {
 const (
 	aiDecisionTTL = 10 * time.Minute // Gemma4 有明確結果時保留 10 分鐘
 	aiFailureTTL  = 30 * time.Second // 判斷失敗只保留 30 秒，Ollama 恢復後很快會重試
+	assetAllowTTL = 2 * time.Minute  // 已允許 HTML 的同源被動資源短暫沿用結果
 )
 
 func (checker *siteChecker) BlockedPagePath() string {
@@ -100,6 +103,7 @@ func newSiteChecker(root string) *siteChecker {
 
 		aiCache:    map[string]aiDecision{},
 		aiInflight: map[string]*aiCall{},
+		assetAllow: map[string]time.Time{},
 	}
 	checker.lists.Store(&domainLists{blacklist: map[string][]string{}, whitelist: map[string][]string{}})
 	return checker
@@ -280,15 +284,18 @@ func (checker *siteChecker) Check(target string) (bool, error) {
 }
 
 func (checker *siteChecker) CheckWithReason(target string) (bool, string, error) {
-	return checker.checkWithContent(target, nil)
+	return checker.checkWithContent(target, nil, false, "")
 }
 
 func (checker *siteChecker) CheckWithContent(target string, contentType string, pageContent []byte) (bool, string, error) {
-	if !strings.Contains(strings.ToLower(contentType), "text/html") &&
-		!strings.Contains(strings.ToLower(contentType), "application/xhtml+xml") {
+	mediaType, _, _ := mime.ParseMediaType(contentType)
+	lowerContentType := strings.ToLower(contentType)
+	isHTML := strings.Contains(lowerContentType, "text/html") ||
+		strings.Contains(lowerContentType, "application/xhtml+xml")
+	if !isHTML {
 		pageContent = nil
 	}
-	return checker.checkWithContent(target, pageContent)
+	return checker.checkWithContent(target, pageContent, isHTML, mediaType)
 }
 
 func (checker *siteChecker) CheckKnown(target string) (bool, bool, string) {
@@ -318,7 +325,7 @@ func (checker *siteChecker) CheckKnown(target string) (bool, bool, string) {
 	return false, false, ""
 }
 
-func (checker *siteChecker) checkWithContent(target string, pageContent []byte) (bool, string, error) {
+func (checker *siteChecker) checkWithContent(target string, pageContent []byte, isHTML bool, mediaType string) (bool, string, error) {
 	if known, allowed, reason := checker.CheckKnown(target); known {
 		return allowed, reason, nil
 	}
@@ -326,13 +333,93 @@ func (checker *siteChecker) checkWithContent(target string, pageContent []byte) 
 	if domain == "" {
 		return false, "NicetOS 無法解析此網址，依安全規則封鎖。", nil
 	}
-	allowed, reason := checker.aiCheck(domain, target, pageContent)
+	if !isHTML && isPassiveAssetType(mediaType) {
+		if checker.hasRecentAllowedOrigin(target) {
+			return true, "同來源網頁已通過 AI 判斷；沿用其被動資源允許結果。", nil
+		}
+	}
+	allowed, reason := checker.aiCheck(domain, target, pageContent, isHTML)
+	if isHTML {
+		if allowed {
+			checker.rememberAllowedOrigin(target)
+		} else {
+			checker.forgetAllowedOrigin(target)
+		}
+	}
 	return allowed, reason, nil
 }
 
-func (checker *siteChecker) aiCheck(domain string, target string, pageContent []byte) (bool, string) {
+func isPassiveAssetType(mediaType string) bool {
+	switch strings.ToLower(mediaType) {
+	case "text/css", "font/otf", "font/ttf", "font/woff", "font/woff2",
+		"application/font-woff", "application/font-woff2", "application/vnd.ms-fontobject":
+		return true
+	default:
+		return false
+	}
+}
+
+func requestOrigin(target string) string {
+	if !strings.Contains(target, "://") {
+		target = "http://" + target
+	}
+	parsed, err := url.Parse(target)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return ""
+	}
+	return strings.ToLower(parsed.Scheme + "://" + parsed.Host)
+}
+
+func (checker *siteChecker) hasRecentAllowedOrigin(target string) bool {
+	origin := requestOrigin(target)
+	if origin == "" {
+		return false
+	}
+	checker.aiMu.Lock()
+	defer checker.aiMu.Unlock()
+	expires, ok := checker.assetAllow[origin]
+	if !ok {
+		return false
+	}
+	if time.Now().After(expires) {
+		delete(checker.assetAllow, origin)
+		return false
+	}
+	return true
+}
+
+func (checker *siteChecker) rememberAllowedOrigin(target string) {
+	origin := requestOrigin(target)
+	if origin == "" {
+		return
+	}
+	checker.aiMu.Lock()
+	if checker.assetAllow == nil {
+		checker.assetAllow = map[string]time.Time{}
+	}
+	now := time.Now()
+	for cachedOrigin, expires := range checker.assetAllow {
+		if now.After(expires) {
+			delete(checker.assetAllow, cachedOrigin)
+		}
+	}
+	checker.assetAllow[origin] = now.Add(assetAllowTTL)
+	checker.aiMu.Unlock()
+}
+
+func (checker *siteChecker) forgetAllowedOrigin(target string) {
+	origin := requestOrigin(target)
+	if origin == "" {
+		return
+	}
+	checker.aiMu.Lock()
+	delete(checker.assetAllow, origin)
+	checker.aiMu.Unlock()
+}
+
+func (checker *siteChecker) aiCheck(domain string, target string, pageContent []byte, isHTML bool) (bool, string) {
 	cacheKey := domain
-	if len(pageContent) > 0 {
+	if isHTML || len(pageContent) > 0 {
 		cacheKey = fmt.Sprintf("%s:%s:%x", domain, target, sha256.Sum256(pageContent))
 	}
 	checker.aiMu.Lock()

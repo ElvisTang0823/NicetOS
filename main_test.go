@@ -39,6 +39,18 @@ func TestPythonExecutablePrefersBundledRuntime(t *testing.T) {
 	}
 }
 
+func TestProxyRootUsesWorkingDirectoryForGoRun(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "main.py"), []byte("# app entry point\n"), 0644); err != nil {
+		t.Fatalf("write application entry point: %v", err)
+	}
+	executable := filepath.Join(t.TempDir(), "go-build", "nicetos.exe")
+
+	if got := proxyRootFrom(executable, root); got != root {
+		t.Fatalf("expected working directory %q, got %q", root, got)
+	}
+}
+
 func TestBundledPythonIncludesRequestsPackageFiles(t *testing.T) {
 	paths := []string{
 		"python_runtime/Lib/site-packages/requests/__init__.py",

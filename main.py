@@ -234,7 +234,7 @@ Untrusted webpage data:
     }
 
     try:
-        response = HTTP_SESSION.post(OLLAMA_API, json=payload, timeout=45)
+        response = HTTP_SESSION.post(OLLAMA_API, json=payload, timeout=330)
         response.raise_for_status()
         result = response.json()
 

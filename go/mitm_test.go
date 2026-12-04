@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -13,6 +14,26 @@ type pageContentTestChecker struct {
 	target      string
 	contentType string
 	content     []byte
+}
+
+type reasonTestChecker struct {
+	target  string
+	allowed bool
+	reason  string
+	err     error
+}
+
+func (checker *reasonTestChecker) Check(string) (bool, error) {
+	return checker.allowed, checker.err
+}
+
+func (checker *reasonTestChecker) CheckWithReason(target string) (bool, string, error) {
+	checker.target = target
+	return checker.allowed, checker.reason, checker.err
+}
+
+func (checker *reasonTestChecker) BlockedPagePath() string {
+	return ""
 }
 
 func (checker *pageContentTestChecker) Check(string) (bool, error) {
@@ -60,6 +81,34 @@ func TestInspectResponseUsesProxyBodyAndForwardsIt(t *testing.T) {
 	}
 	if !strings.Contains(output.String(), body) {
 		t.Errorf("expected forwarded response to preserve body %q, got %q", body, output.String())
+	}
+}
+
+func TestCheckURLWithoutPageUsesReasonChecker(t *testing.T) {
+	const target = "https://example.com/unavailable"
+	checker := &reasonTestChecker{allowed: false, reason: "AI blocked URL"}
+
+	allowed, reason := checkURLWithoutPage(checker, target)
+	if allowed {
+		t.Fatal("expected URL-only check to block")
+	}
+	if checker.target != target {
+		t.Fatalf("expected URL-only check for %q, got %q", target, checker.target)
+	}
+	if reason != checker.reason {
+		t.Fatalf("expected reason %q, got %q", checker.reason, reason)
+	}
+}
+
+func TestCheckURLWithoutPageFailsClosedOnCheckerError(t *testing.T) {
+	checker := &reasonTestChecker{allowed: true, err: errors.New("checker failed")}
+
+	allowed, reason := checkURLWithoutPage(checker, "https://example.com")
+	if allowed {
+		t.Fatal("expected URL-only check to fail closed")
+	}
+	if !strings.Contains(reason, "checker failed") {
+		t.Fatalf("expected failure reason to be retained, got %q", reason)
 	}
 }
 

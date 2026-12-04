@@ -92,6 +92,19 @@ type testChecker struct {
 	root string
 }
 
+type upstreamFallbackTestChecker struct {
+	testChecker
+	allowed bool
+	calls   int
+	target  string
+}
+
+func (checker *upstreamFallbackTestChecker) CheckWithReason(target string) (bool, string, error) {
+	checker.calls++
+	checker.target = target
+	return checker.allowed, "AI URL-only decision", nil
+}
+
 func (c *testChecker) Check(target string) (bool, error) {
 	return false, nil
 }
@@ -121,6 +134,56 @@ func TestBasicConnectBlockedResponseRendersHTML(t *testing.T) {
 	body := res.Body.String()
 	if !strings.Contains(body, "危險網站") || !strings.Contains(body, "NicetOS") {
 		t.Fatalf("expected blocked page HTML, got %q", body)
+	}
+}
+
+func TestInspectedHTTPUsesURLOnlyCheckAfterUpstreamFailure(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "assets"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "assets", "index.html"), []byte("blocked: {{BLOCK_REASON}}"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	checker := &upstreamFallbackTestChecker{
+		testChecker: testChecker{root: root},
+		allowed:     false,
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:1/unavailable", nil)
+	res := httptest.NewRecorder()
+
+	handleInspectedHTTP(res, req, checker)
+
+	if checker.calls != 1 {
+		t.Fatalf("expected one URL-only decision after upstream failure, got %d", checker.calls)
+	}
+	if checker.target != req.URL.String() {
+		t.Fatalf("expected target %q, got %q", req.URL.String(), checker.target)
+	}
+	if res.Code != http.StatusForbidden {
+		t.Fatalf("expected blocked response, got %d", res.Code)
+	}
+	if !strings.Contains(res.Body.String(), "AI URL-only decision") {
+		t.Fatalf("expected AI reason in block page, got %q", res.Body.String())
+	}
+}
+
+func TestInspectedHTTPReturnsBadGatewayWhenURLOnlyCheckAllows(t *testing.T) {
+	root := t.TempDir()
+	checker := &upstreamFallbackTestChecker{
+		testChecker: testChecker{root: root},
+		allowed:     true,
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:1/unavailable", nil)
+	res := httptest.NewRecorder()
+
+	handleInspectedHTTP(res, req, checker)
+
+	if checker.calls != 1 {
+		t.Fatalf("expected one URL-only decision after upstream failure, got %d", checker.calls)
+	}
+	if res.Code != http.StatusBadGateway {
+		t.Fatalf("expected upstream failure response after AI allowed URL, got %d", res.Code)
 	}
 }
 

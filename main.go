@@ -33,6 +33,7 @@ var (
 )
 
 const hashCapacity = 142867
+const pythonDecisionTimeout = 6 * time.Minute
 
 var listURLs = map[string]string{
 	"blacklist": "https://raw.githubusercontent.com/ElvisTang0823/NicetOS/main/data/blacklist.json",
@@ -174,7 +175,7 @@ func pythonCheckURL(root string, target string, ollamaAPI string) (bool, error) 
 		return false, errors.New("python interpreter not found")
 	}
 	args := append(prefixArgs, scriptPath, target)
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), pythonDecisionTimeout)
 	defer cancel()
 	execCmd := exec.CommandContext(ctx, python, args...)
 	execCmd.Env = append(replaceEnvironment(os.Environ(), "PYTHONPATH", "NICETOS_OLLAMA_API"),
@@ -215,7 +216,7 @@ func pythonCheckURLWithContent(root string, target string, ollamaAPI string, pag
 	}
 	script := "import json,sys; sys.path.insert(0,sys.argv[1]); import main; page_html=sys.stdin.buffer.read(); result=main.check_url_with_details(sys.argv[2], page_html) if page_html else main.check_url_with_details(sys.argv[2]); print(json.dumps(result, ensure_ascii=False))"
 	args := append(prefixArgs, "-c", script, root, target)
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), pythonDecisionTimeout)
 	defer cancel()
 	command := exec.CommandContext(ctx, python, args...)
 	if len(pageHTML) > 0 {
@@ -231,7 +232,7 @@ func pythonCheckURLWithContent(root string, target string, ollamaAPI string, pag
 	}
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
-			return decisionDetails{}, fmt.Errorf("%w: Python/Gemma4 判斷逾時（60 秒）", proxy.ErrUnknownDecision)
+			return decisionDetails{}, fmt.Errorf("%w: Python/Gemma4 判斷逾時（%s）", proxy.ErrUnknownDecision, pythonDecisionTimeout)
 		}
 		return decisionDetails{}, err
 	}
@@ -558,20 +559,23 @@ func proxyRoot() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// executable 可能在 go/ 目錄內（e.g., e:\NicetOS\go\NicetOS-windows-amd64.exe）
-	// 或根目錄（e.g., e:\NicetOS\main 在 go run . 時）
-	// 先檢查是否 main.py 在當前目錄，若沒有則往上一層找
+	workingDirectory, _ := os.Getwd()
+	return proxyRootFrom(executable, workingDirectory), nil
+}
+
+func proxyRootFrom(executable string, workingDirectory string) string {
+	// go run 的執行檔位於暫存目錄，需額外從啟動工作目錄尋找專案資產。
 	exeDir := filepath.Dir(filepath.Clean(executable))
-	if _, err := os.Stat(filepath.Join(exeDir, "main.py")); err == nil {
-		return exeDir, nil
+	candidates := []string{exeDir, filepath.Dir(exeDir), workingDirectory}
+	for _, candidate := range candidates {
+		if candidate == "" {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(candidate, "main.py")); err == nil {
+			return candidate
+		}
 	}
-	// 若 main.py 不在 exe 目錄，試試父目錄
-	parentDir := filepath.Dir(exeDir)
-	if _, err := os.Stat(filepath.Join(parentDir, "main.py")); err == nil {
-		return parentDir, nil
-	}
-	// 都找不到，就用 exe 所在目錄
-	return exeDir, nil
+	return exeDir
 }
 
 func main() {
@@ -595,30 +599,29 @@ func main() {
 	if err := checker.loadListsFromDisk(); err != nil {
 		log.Fatalf("Failed to load domain lists: %v", err)
 	}
-	listRefreshStop := make(chan struct{})
-	checker.startListRefresh(listRefreshStop)
-	defer close(listRefreshStop)
-
 	// 先用程式內附的套件檔案修復（不需網路）；還是不能用，再用 pip 重新安裝。
 	if err := ensureBundledPythonAssets(root); err != nil {
 		log.Printf("[PYTHON] 內嵌套件修復失敗：%v；改用 pip 嘗試", err)
 	}
 	if err := ensurePythonPackages(root); err != nil {
-		log.Printf("[PYTHON] 套件無法使用：%v；Gemma4 判斷會失敗，非白名單網址將依安全規則封鎖", err)
+		log.Fatalf("[PYTHON] Python 套件無法使用，無法啟動 AI 網址判斷：%v", err)
 	}
 
 	ollama, err := startBundledOllama(root)
 	if err != nil {
-		log.Printf("[OLLAMA] 支援測試：失敗；原因：%v；Gemma4 無法使用，非白名單網址將依安全規則封鎖", err)
-	} else {
-		defer func() {
-			if closeErr := ollama.Close(); closeErr != nil {
-				log.Printf("[OLLAMA] failed to stop local server: %v", closeErr)
-			}
-		}()
-		checker.ollamaAPI = ollama.apiURL
-		log.Printf("[OLLAMA] project-local model is ready at %s", ollama.apiURL)
+		log.Fatalf("[OLLAMA] 支援測試失敗，無法啟動 AI 網址判斷：%v", err)
 	}
+	defer func() {
+		if closeErr := ollama.Close(); closeErr != nil {
+			log.Printf("[OLLAMA] failed to stop local server: %v", closeErr)
+		}
+	}()
+	checker.ollamaAPI = ollama.apiURL
+	log.Printf("[OLLAMA] project-local model is ready at %s", ollama.apiURL)
+
+	listRefreshStop := make(chan struct{})
+	checker.startListRefresh(listRefreshStop)
+	defer close(listRefreshStop)
 
 	server, err := proxy.StartTransparentProxy(*listenAddress, checker)
 	if err != nil {

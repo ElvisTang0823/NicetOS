@@ -235,6 +235,12 @@ func handleInspectedHTTP(response http.ResponseWriter, request *http.Request, ch
 	removeHopByHopHeaders(outgoing.Header)
 	upstream, err := upstreamTransport.RoundTrip(outgoing)
 	if err != nil {
+		log.Printf("[PROXY] upstream request failed for %s: %v; retrying AI check without page content", target, err)
+		allowed, reason := checkURLWithoutPage(checker, target)
+		if !allowed {
+			serveBlockedPage(response, checker, reason)
+			return
+		}
 		http.Error(response, "upstream request failed", http.StatusBadGateway)
 		return
 	}

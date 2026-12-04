@@ -149,6 +149,12 @@ func handleHTTPConnection(connection net.Conn, reader *bufio.Reader, original st
 	}}
 	response, err := transport.RoundTrip(request)
 	if err != nil {
+		log.Printf("[PROXY] upstream request failed for %s: %v; retrying AI check without page content", target, err)
+		allowed, reason := checkURLWithoutPage(checker, target)
+		if !allowed {
+			writeBlockedHTTPResponse(connection, checker, reason)
+			return
+		}
 		writeProxyError(connection, http.StatusBadGateway, "upstream request failed")
 		return
 	}

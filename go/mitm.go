@@ -254,6 +254,24 @@ func inspectAndWriteResponse(writer io.Writer, checker URLChecker, target string
 	return response.Write(writer)
 }
 
+func checkURLWithoutPage(checker URLChecker, target string) (bool, string) {
+	allowed, reason, err := checkWithReason(checker, target)
+	if err != nil {
+		if strings.TrimSpace(reason) == "" {
+			reason = fmt.Sprintf("NicetOS 無法完成網址判斷（%v），依安全規則封鎖。", err)
+		}
+		return false, reason
+	}
+	return allowed, reason
+}
+
+func writeUpstreamFailureResponse(writer io.Writer) {
+	const body = "upstream request failed\n"
+	_, _ = fmt.Fprintf(writer,
+		"HTTP/1.1 %d %s\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+		http.StatusBadGateway, http.StatusText(http.StatusBadGateway), len(body), body)
+}
+
 func inspectResponse(checker URLChecker, target string, response *http.Response) (bool, string, error) {
 	known, allowed, reason := knownDecision(checker, target)
 	if !known {
@@ -393,7 +411,14 @@ func serveInspectedTLSConnection(connection net.Conn, reader *bufio.Reader, host
 	}
 	response, err := transport.RoundTrip(request)
 	if err != nil {
-		return fmt.Errorf("HTTPS upstream request failed: %w", err)
+		log.Printf("[PROXY] HTTPS upstream request failed for %s: %v; retrying AI check without page content", target, err)
+		allowed, reason := checkURLWithoutPage(checker, target)
+		if !allowed {
+			writeBlockedHTTPResponse(tlsConnection, checker, reason)
+			return nil
+		}
+		writeUpstreamFailureResponse(tlsConnection)
+		return nil
 	}
 	response.Close = true
 	if err := inspectAndWriteResponse(tlsConnection, checker, target, response); err != nil {
